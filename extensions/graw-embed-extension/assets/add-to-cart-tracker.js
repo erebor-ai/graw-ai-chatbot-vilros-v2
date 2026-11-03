@@ -113,6 +113,8 @@
         variantTitle: item.variant_title,
         quantity: item.quantity,
         price: typeof item.price === 'number' ? item.price / 100 : null,
+        // The dashboard sums cartValue, so it must be the line total, not the unit price.
+        cartValue: typeof item.final_line_price === 'number' ? item.final_line_price / 100 : null,
         currency: window.Shopify?.currency?.active || window.GRAW_AI_SETTINGS?.shopCurrency
       });
     },

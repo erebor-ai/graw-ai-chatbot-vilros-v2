@@ -835,8 +835,9 @@ export const action: ActionFunction = async ({ request, context }) => {
             attributionType,
             eventType,
             userId: data.userId || null,
-            customerId: data.customerId?.toString() || null,
-            customerEmail: data.customerEmail || null,
+            // Never persisted: the dashboard doesn't use them, and older cached scripts may still send them.
+            customerId: null,
+            customerEmail: null,
             sessionId: data.sessionId || null,
             cartValue: data.cartValue ? parseFloat(data.cartValue) : (data.price ? parseFloat(data.price) : null),
             daysSinceInteraction: data.daysSinceInteraction ? parseFloat(data.daysSinceInteraction) : null,
