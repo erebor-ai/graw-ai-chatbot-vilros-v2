@@ -51,8 +51,10 @@ const OutOfStockHandler = {
           this.setupVariantChangeListeners();
         }
         
-        // Clean up when page unloads
-        window.addEventListener("beforeunload", () => this.cleanup());
+        // Clean up when page unloads, but not when it is kept for back/forward cache
+        window.addEventListener("pagehide", (event) => {
+          if (!event.persisted) this.cleanup();
+        });
       } catch (error) {
         GrawLogger.error("Error initializing OutOfStockHandler:", error);
       }

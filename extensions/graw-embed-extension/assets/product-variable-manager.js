@@ -21,8 +21,18 @@ const ProductVariableManager = {
             if (this.isProductPage()) {
                 this.handleProductPageEntry();
             }
-            // Clean up when the page unloads
-            window.addEventListener("beforeunload", () => this.cleanup());
+            // Leaving must always tell the bot; a bfcache-bound page also keeps its observers for Back.
+            window.addEventListener("pagehide", (event) => {
+                if (event.persisted) {
+                    if (this.currentPageType === "product") this.handleProductPageExit();
+                } else {
+                    this.cleanup();
+                }
+            });
+            // Restored from bfcache: init() does not run again, so re-announce the product page.
+            window.addEventListener("pageshow", (event) => {
+                if (event.persisted && this.isProductPage()) this.handleProductPageEntry();
+            });
         } catch (error) {
             GrawLogger.error("Error initializing ProductVariableManager:", error);
             // Consider displaying an error message to the user

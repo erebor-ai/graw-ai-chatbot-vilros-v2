@@ -172,9 +172,7 @@
         conversationOngoing: true,
         cartValue: this.getCartValue(),
         itemCount: this.getCartItemCount(),
-        shopDomain: window.GRAW_AI_SETTINGS?.shopDomain || window.Shopify?.shop,
-        customerEmail: this.getCustomerEmail(),
-        customerId: this.getCustomerId()
+        shopDomain: window.GRAW_AI_SETTINGS?.shopDomain || window.Shopify?.shop
       };
       
       // Store in sessionStorage for persistence
@@ -266,27 +264,6 @@
       
       // Fallback to sessionStorage
       return sessionStorage.getItem('graw_user_id') || 'unknown';
-    },
-    
-    /**
-     * Get customer email if available
-     */
-    getCustomerEmail: function() {
-      // Try various sources
-      return window.customerData?.customer?.email || 
-             window.Shopify?.customer?.email ||
-             sessionStorage.getItem('graw_customer_email') ||
-             null;
-    },
-    
-    /**
-     * Get customer ID if available
-     */
-    getCustomerId: function() {
-      return window.customerData?.customer?.id || 
-             window.Shopify?.customer?.id ||
-             sessionStorage.getItem('graw_customer_id') ||
-             null;
     },
     
     /**
