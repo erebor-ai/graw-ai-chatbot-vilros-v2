@@ -306,10 +306,9 @@
               window.SimpleAttributionTracker.init();
             }
 
-            ['unload', 'beforeunload'].forEach((event) => {
-              window.addEventListener(event, () => {
-                if (typeof GiftCardAllocator !== 'undefined' && GiftCardAllocator.cleanup) GiftCardAllocator.cleanup();
-              });
+            window.addEventListener('pagehide', (event) => {
+              if (event.persisted) return; // page may be restored from back/forward cache, so keep the timer
+              if (typeof GiftCardAllocator !== 'undefined' && GiftCardAllocator.cleanup) GiftCardAllocator.cleanup();
             });
             GrawLogger.log('GRAW AI: All GRAW AI handlers initialized.');
           } catch (error) {
