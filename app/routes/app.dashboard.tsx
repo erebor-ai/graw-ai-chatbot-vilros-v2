@@ -115,7 +115,8 @@ import {
   ResponsiveContainer
 } from 'recharts';
 import { authenticate } from "../shopify.server";
-import { getVoiceflowApiKey, validateVoiceflowApiKey, getVoiceflowProjectId, validateVoiceflowProjectId } from "../voiceflow.server";
+import { getVoiceflowSecretKey, validateVoiceflowSecretKey, getVoiceflowProjectId, validateVoiceflowProjectId } from "../voiceflow.server";
+import { fetchVoiceflowAnalytics, type InteractionItem, type FunctionUsageItem } from "../voiceflow-analytics.server";
 import { VOICEFLOW_CONFIG } from "../config.server";
 import prisma from "../db.server";
 
@@ -701,9 +702,9 @@ function getDateRange(range: string) {
 
 // Helper function to process time series data from API responses
 function processTimeSeriesData(
-  results: PromiseSettledResult<any>[], 
+  interactionItems: InteractionItem[] | null,
+  functionItems: FunctionUsageItem[] | null,
   functionIdMappings: any,
-  startDate: Date,
   dateRangeParam: string,
   completedSales: any[],
   attributions: any[] = [],
@@ -729,14 +730,9 @@ function processTimeSeriesData(
       attributedCartAdditionsValue: number;
     }>();
     
-    // Process interactions data (from first query)
-    if (results[0]?.status === "fulfilled" && results[0].value?.result?.items) {
-      const interactionsItems = results[0].value.result.items.filter((item: any) => {
-        const isWithinDateRange = item.period >= startDate.toISOString();
-        const isCorrectType = item.type === 'dialog-management' || item.type === 'chat';
-        const isProduction = item.environmentID === VOICEFLOW_CONFIG.production_environment_id; // add
-        return isWithinDateRange && isCorrectType && isProduction;
-      });
+    // Process interactions data
+    if (interactionItems) {
+      const interactionsItems = interactionItems;
       
       // Aggregate interactions by period
       interactionsItems.forEach((item: any) => {
@@ -765,12 +761,8 @@ function processTimeSeriesData(
       });
     }
     
-    // Process function usage data (from second query)
-    if (results[1]?.status === "fulfilled" && results[1].value?.result?.items) {
-      const functionItems = results[1].value.result.items.filter((item: any) => 
-        item.period >= startDate.toISOString() &&
-        item.environmentID === VOICEFLOW_CONFIG.production_environment_id // add
-      );
+    // Process function usage data (one result set per time bucket)
+    if (functionItems) {
       
       // Aggregate function data by period and function type
       functionItems.forEach((item: any) => {
@@ -969,15 +961,15 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     const shopDomain = session.shop;
 
     // 1. Get Voiceflow credentials from environment
-    const voiceflowApiKey = getVoiceflowApiKey();
+    const voiceflowSecretKey = getVoiceflowSecretKey();
     const voiceflowProjectId = getVoiceflowProjectId();
 
     console.log('Voiceflow project ID:', voiceflowProjectId);
     
-    if (!validateVoiceflowApiKey(voiceflowApiKey)) {
+    if (!validateVoiceflowSecretKey(voiceflowSecretKey)) {
       return new Response(JSON.stringify({
         analyticsData: null,
-        error: "Voiceflow API key not found. Please configure your integration first.",
+        error: "Voiceflow secret key not found. Please configure your integration first.",
         dateRange: { from: "", to: "", currencySymbol: "$", label: "" }
       }), {
         status: 200,
@@ -1016,60 +1008,26 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     };
     const dateRangeLabel = dateRangeLabels[dateRangeParam as keyof typeof dateRangeLabels] || 'Last 7 days';
 
-    // 3. Define multiple analytics queries
-    const queries = [
-      // Total Interactions (main metric) - using your working query
-      {
-        data: {
-          name: "interactions",
-          filter: {
-            projectID: voiceflowProjectId,
-            startTime: start.toISOString(),
-            endTime: end.toISOString(),
-            limit: 500
-          }
-        }
-      },
-      // Function usage query - we'll make one call and filter results by function name
-      {
-        data: {
-          name: "function_usage",
-          filter: {
-            projectID: voiceflowProjectId,
-            startTime: start.toISOString(),
-            endTime: end.toISOString(),
-            limit: 500
-          }
-        }
-      }
-    ];
+    // 3. Fetch analytics from the Voiceflow Platform API
+    // (hourly buckets for single-day ranges, daily buckets otherwise)
+    const analyticsGranularity = dateRangeParam === 'today' || dateRangeParam === 'yesterday' ? 'hour' : 'day';
 
-    // 4. Fetch data from Voiceflow for each metric
     console.log(`Making Voiceflow analytics requests for ${shopDomain}`);
-    
-    const results = await Promise.allSettled(
-      queries.map(async (queryBody, index) => {
-        console.log(`Query ${index + 1}:`, JSON.stringify(queryBody, null, 2));
-        
-        const response = await fetch("https://analytics-api.voiceflow.com/v2/query/usage", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: voiceflowApiKey,
-          },
-          body: JSON.stringify(queryBody),
-        });
 
-        if (!response.ok) {
-          console.error(`Voiceflow API error for query ${index + 1}:`, response.status, response.statusText);
-          throw new Error(`Query ${index + 1} failed: ${response.statusText}`);
-        }
+    const analyticsResult = await fetchVoiceflowAnalytics({
+      secretKey: voiceflowSecretKey!,
+      projectId: voiceflowProjectId!,
+      start,
+      end,
+      granularity: analyticsGranularity,
+    });
+    const { interactionItems, functionItems } = analyticsResult;
 
-        const data = await response.json();
-        console.log(`Response ${index + 1}:`, JSON.stringify(data, null, 2));
-        return data;
-      })
-    );
+    if (analyticsResult.failedFunctionBuckets > 0) {
+      console.warn(
+        `[Dashboard] ${analyticsResult.failedFunctionBuckets}/${analyticsResult.totalFunctionBuckets} function-usage buckets failed; affected buckets count as 0`
+      );
+    }
 
     // 5. Process the results
     const analyticsData: VoiceflowAnalyticsData = {
@@ -1112,122 +1070,41 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       klaviyoEvents: ["67f507b861af1de5274cd007"]
     };
 
-    // Extract data from each query result
-    results.forEach((result, index) => {
-      if (result.status === "fulfilled" && result.value?.result?.items) {
-        let filteredItems;
-        
-        // Special handling for interactions query (index 0) - use your working logic
-        if (index === 0) {
-          filteredItems = result.value.result.items.filter((item: any) => {
-            const isWithinDateRange = item.period >= start.toISOString();
-            const isCorrectType = item.type === 'dialog-management' || item.type === 'chat';
-            const isProduction = item.environmentID === VOICEFLOW_CONFIG.production_environment_id; // add this
-            return isWithinDateRange && isCorrectType && isProduction;
-          });
-        } else if (index === 1) {
-          // Function usage query - filter by date and then by function IDs for different metrics
-          const allFunctionItems = result.value.result.items.filter((item: any) => 
-            item.period >= start.toISOString() &&
-            item.environmentID === VOICEFLOW_CONFIG.production_environment_id // add this
-          );
-          
-          // Calculate each function-based metric separately using functionID instead of name
-          // User tracking breakdown
-          const shopifyCustomerItems = allFunctionItems.filter((item: any) => 
-            functionIdMappings.shopifyCustomers.includes(item.functionID)
-          );
-          analyticsData.shopifyCustomers = shopifyCustomerItems.reduce((sum: number, item: any) => 
-            sum + (item.count || 0), 0
-          );
-          
-          const klaviyoCustomerItems = allFunctionItems.filter((item: any) => 
-            functionIdMappings.klaviyoCustomers.includes(item.functionID)
-          );
-          analyticsData.klaviyoCustomers = klaviyoCustomerItems.reduce((sum: number, item: any) => 
-            sum + (item.count || 0), 0
-          );
-          
-          const unknownCustomerItems = allFunctionItems.filter((item: any) => 
-            functionIdMappings.unknownCustomers.includes(item.functionID)
-          );
-          analyticsData.unknownCustomers = unknownCustomerItems.reduce((sum: number, item: any) => 
-            sum + (item.count || 0), 0
-          );
-          
-          // Total sessions (sum of all user types)
-          analyticsData.sessions = (analyticsData.shopifyCustomers || 0) + 
-                                  (analyticsData.klaviyoCustomers || 0) + 
-                                  (analyticsData.unknownCustomers || 0);
-          
-          // Order Actions breakdown
-          const cancelOrderItems = allFunctionItems.filter((item: any) => 
-            functionIdMappings.cancelOrders.includes(item.functionID)
-          );
-          analyticsData.cancelOrders = cancelOrderItems.reduce((sum: number, item: any) => 
-            sum + (item.count || 0), 0
-          );
-          
-          const trackOrderItems = allFunctionItems.filter((item: any) => 
-            functionIdMappings.trackOrders.includes(item.functionID)
-          );
-          analyticsData.trackOrders = trackOrderItems.reduce((sum: number, item: any) => 
-            sum + (item.count || 0), 0
-          );
-          
-          const returnOrderItems = allFunctionItems.filter((item: any) => 
-            functionIdMappings.returnOrders.includes(item.functionID)
-          );
-          analyticsData.returnOrders = returnOrderItems.reduce((sum: number, item: any) => 
-            sum + (item.count || 0), 0
-          );
-          
-          // Total order actions
-          analyticsData.orderActions = (analyticsData.cancelOrders || 0) + 
-                                      (analyticsData.trackOrders || 0) + 
-                                      (analyticsData.returnOrders || 0);
-          
-          // Adds to Cart
-          const addToCartItems = allFunctionItems.filter((item: any) => 
-            functionIdMappings.addsToCart.includes(item.functionID)
-          );
-          analyticsData.addsToCart = addToCartItems.reduce((sum: number, item: any) => 
-            sum + (item.count || 0), 0
-          );
-          
-          // Emails Captured
-          const emailCaptureItems = allFunctionItems.filter((item: any) => 
-            functionIdMappings.emailsCaptured.includes(item.functionID)
-          );
-          analyticsData.emailsCaptured = emailCaptureItems.reduce((sum: number, item: any) => 
-            sum + (item.count || 0), 0
-          );
-          
-          // Klaviyo Events
-          const klaviyoItems = allFunctionItems.filter((item: any) => 
-            functionIdMappings.klaviyoEvents.includes(item.functionID)
-          );
-          analyticsData.klaviyoEvents = klaviyoItems.reduce((sum: number, item: any) => 
-            sum + (item.count || 0), 0
-          );
-          
-          // Skip the standard processing for function usage query
-          return;
-        }
-        
-        const total = filteredItems.reduce((sum: number, item: any) => 
-          sum + (item.count || 0), 0
-        );
-        
-        // Assign to the correct metric based on query index
-        switch (index) {
-          case 0: analyticsData.interactions = total; break;  // Total interactions
-          // case 1 is handled above (function usage query)
-        }
-      } else {
-        console.warn(`Query ${index + 1} failed:`, result.status === "rejected" ? result.reason : "Unknown error");
-      }
-    });
+    // Totals are the sum of the per-bucket results
+    if (interactionItems) {
+      analyticsData.interactions = interactionItems.reduce((sum, item) => sum + (item.count || 0), 0);
+    } else {
+      console.warn("Voiceflow interaction-count query failed");
+    }
+
+    if (functionItems) {
+      const sumFunction = (ids: string[]) =>
+        functionItems.reduce((sum, item) => sum + (ids.includes(item.functionID) ? item.count || 0 : 0), 0);
+
+      // User tracking breakdown
+      analyticsData.shopifyCustomers = sumFunction(functionIdMappings.shopifyCustomers);
+      analyticsData.klaviyoCustomers = sumFunction(functionIdMappings.klaviyoCustomers);
+      analyticsData.unknownCustomers = sumFunction(functionIdMappings.unknownCustomers);
+
+      // Total sessions (sum of all user types)
+      analyticsData.sessions = (analyticsData.shopifyCustomers || 0) +
+                              (analyticsData.klaviyoCustomers || 0) +
+                              (analyticsData.unknownCustomers || 0);
+
+      // Order actions breakdown
+      analyticsData.cancelOrders = sumFunction(functionIdMappings.cancelOrders);
+      analyticsData.trackOrders = sumFunction(functionIdMappings.trackOrders);
+      analyticsData.returnOrders = sumFunction(functionIdMappings.returnOrders);
+      analyticsData.orderActions = (analyticsData.cancelOrders || 0) +
+                                  (analyticsData.trackOrders || 0) +
+                                  (analyticsData.returnOrders || 0);
+
+      analyticsData.addsToCart = sumFunction(functionIdMappings.addsToCart);
+      analyticsData.emailsCaptured = sumFunction(functionIdMappings.emailsCaptured);
+      analyticsData.klaviyoEvents = sumFunction(functionIdMappings.klaviyoEvents);
+    } else {
+      console.warn("Voiceflow function-usage queries failed");
+    }
     
     // 6. Query attribution data from database
     let attributions: any[] = [];
@@ -1423,7 +1300,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     
     // 7. Process time series data for charts
     // processTimeSeriesData returns chart-ready data, so we assign it directly
-    const chartReadyTimeSeriesData = processTimeSeriesData(results, functionIdMappings, start, dateRangeParam, completedSales, attributions, cartAttributions);
+    const chartReadyTimeSeriesData = processTimeSeriesData(interactionItems, functionItems, functionIdMappings, dateRangeParam, completedSales, attributions, cartAttributions);
     console.log('Chart-ready time series data:', chartReadyTimeSeriesData ? chartReadyTimeSeriesData.length : 0, 'data points');
     analyticsData.timeSeriesData = chartReadyTimeSeriesData;
 

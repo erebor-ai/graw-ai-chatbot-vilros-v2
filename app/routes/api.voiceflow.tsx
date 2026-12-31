@@ -207,103 +207,15 @@ export const loader: LoaderFunction = async ({ request, context }) => {
         }));
       }
 
-      const projectID = url.searchParams.get("projectID");
-      if (!projectID) {
-        return cors(request, new Response(JSON.stringify({ error: "Missing projectID parameter" }), {
-          status: 400,
-          headers: { "Content-Type": "application/json" }
-        }));
-      }
-
-      const voiceflowApiKey = getVoiceflowApiKey();
-      if (!validateVoiceflowApiKey(voiceflowApiKey)) {
-        return cors(request, new Response(JSON.stringify({ error: "Voiceflow API key not configured" }), {
-          status: 404,
-          headers: { "Content-Type": "application/json" }
-        }));
-      }
-
-      try {
-        let totalDeleted = 0;
-        let skip = 0;
-        const take = 100; // max allowed by API
-        let hasMore = true;
-
-        while (hasMore) {
-          // Fetch a page of transcripts
-          const searchResponse = await fetch(
-            `https://analytics-api.voiceflow.com/v1/transcript/project/${projectID}?take=${take}&skip=${skip}&order=DESC`,
-            {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                "Authorization": voiceflowApiKey,
-              },
-              body: JSON.stringify({}) // empty body = no filters = all transcripts
-            }
-          );
-
-          if (!searchResponse.ok) {
-            throw new Error(`Failed to fetch transcripts: ${searchResponse.status} ${searchResponse.statusText}`);
-          }
-
-          const searchData = await searchResponse.json();
-          const transcripts = searchData.transcripts || [];
-
-          console.log(`[Wipe Transcripts] Fetched ${transcripts.length} transcripts (skip=${skip})`);
-
-          if (transcripts.length === 0) {
-            hasMore = false;
-            break;
-          }
-
-          // Delete each transcript in this page
-          const deleteResults = await Promise.allSettled(
-            transcripts.map((transcript: any) =>
-              fetch(`https://analytics-api.voiceflow.com/v1/transcript/${transcript.id}`, {
-                method: "DELETE",
-                headers: {
-                  "Authorization": voiceflowApiKey,
-                }
-              })
-            )
-          );
-
-          const succeeded = deleteResults.filter(r => r.status === "fulfilled").length;
-          const failed = deleteResults.filter(r => r.status === "rejected").length;
-          totalDeleted += succeeded;
-
-          console.log(`[Wipe Transcripts] Page deleted: ${succeeded} succeeded, ${failed} failed`);
-
-          // If we got fewer than take, we've hit the end
-          if (transcripts.length < take) {
-            hasMore = false;
-          } else {
-            skip += take;
-          }
-        }
-
-        console.log(`[Wipe Transcripts] Complete. Total deleted: ${totalDeleted}`);
-
-        return cors(request, new Response(JSON.stringify({
-          success: true,
-          deleted: totalDeleted,
-          message: `Deleted ${totalDeleted} transcripts`
-        }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" }
-        }));
-
-      } catch (error: any) {
-        console.error("[Wipe Transcripts] Error:", error);
-        return cors(request, new Response(JSON.stringify({
-          error: "Wipe failed",
-          message: error.message
-        }), {
-          status: 500,
-          headers: { "Content-Type": "application/json" }
-        }));
-      }
+      // The Voiceflow Platform API (v1/stable) has no transcript delete endpoint,
+      // so bulk deletion is no longer possible from this app.
+      return cors(request, new Response(JSON.stringify({
+        error: "Not implemented",
+        message: "Transcript deletion is not available in the Voiceflow Platform API. Contact Voiceflow support to delete transcripts."
+      }), {
+        status: 501,
+        headers: { "Content-Type": "application/json" }
+      }));
     }    
 
     // Handle debug attribution request
