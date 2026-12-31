@@ -4,7 +4,7 @@ import { useState, useEffect, useCallback } from "react";
 import { Page } from "@shopify/polaris";
 import { ClipboardIcon, RefreshIcon } from "@shopify/polaris-icons";
 import { authenticate } from "../shopify.server";
-import { getVoiceflowApiKey, getVoiceflowProjectId, validateVoiceflowApiKey, validateVoiceflowProjectId } from "../voiceflow.server";
+import { getVoiceflowSecretKey, getVoiceflowProjectId, getVoiceflowEnvironmentAlias, validateVoiceflowSecretKey, validateVoiceflowProjectId, voiceflowPlatformFetch } from "../voiceflow.server";
 import { ENABLE_EVALUATIONS, EVALUATION_IDS, VOICEFLOW_CONFIG } from "../config.server";
 
 const SENTIMENT_LABELS: Record<string, { label: string; tone: string }> = {
@@ -71,22 +71,87 @@ interface LoaderData {
   projectId?: string;
 }
 
-// --- Helper to calculate Production Environment ID ---
-function getProductionEnvironmentId(projectId: string) {
-  if (!projectId || projectId.length < 2) return projectId;
-  try {
-    const prefix = projectId.slice(0, -2);
-    const suffix = projectId.slice(-2);
-    const val = parseInt(suffix, 16);
-    const newVal = val + 2;
-    return prefix + newVal.toString(16).padStart(2, '0');
-  } catch (e) { return projectId; }
+// --- Helper: Fetch a single transcript (with conversation logs) ---
+async function fetchTranscriptDetail(secretKey: string, projectId: string, transcriptId: string) {
+  const response = await voiceflowPlatformFetch(
+    `/v1/stable/transcript/${encodeURIComponent(transcriptId)}?projectID=${projectId}&filterConversation=true`,
+    secretKey
+  );
+  if (!response.ok) {
+    throw new Error(`Failed to fetch transcript ${transcriptId} (HTTP ${response.status})`);
+  }
+  return response.json();
 }
+
+// --- Helper: List real conversations, newest first ---
+// POST /v1/stable/transcript/search takes take/skip in the body and has no order
+// parameter, so fetch in batches, keep only transcripts whose "real conversation"
+// property is true, sort newest first and slice out the requested page.
+const TRANSCRIPT_BATCH_SIZE = 100;
+const TRANSCRIPT_MAX_BATCHES = 20;
+
+function isRealConversation(transcript: any) {
+  return (transcript.properties || []).some(
+    (p: any) =>
+      (p.id === VOICEFLOW_CONFIG.real_convo_prop_id || p.name === 'real_conversation_started') &&
+      String(p.value).toLowerCase() === 'true'
+  );
+}
+
+async function fetchRealConversations(secretKey: string, projectId: string, skip: number, take: number) {
+  const wanted = skip + take;
+  const environmentAlias = getVoiceflowEnvironmentAlias();
+  const matches: any[] = [];
+  let newestFirst: boolean | null = null;
+
+  for (let batch = 0; batch < TRANSCRIPT_MAX_BATCHES; batch++) {
+    const response = await voiceflowPlatformFetch(
+      `/v1/stable/transcript/search?projectID=${projectId}`,
+      secretKey,
+      {
+        method: 'POST',
+        body: {
+          take: TRANSCRIPT_BATCH_SIZE,
+          skip: batch * TRANSCRIPT_BATCH_SIZE,
+          ...(environmentAlias ? { environmentAlias } : {}),
+        },
+      }
+    );
+
+    if (!response.ok) {
+      console.error('[LOADER ERROR] Voiceflow transcript search error:', response.status, await response.text().catch(() => ''));
+      throw new Error(`Failed to fetch transcript list (HTTP ${response.status})`);
+    }
+
+    const data = await response.json();
+    const transcripts: any[] = data.transcripts || [];
+
+    if (newestFirst === null && transcripts.length > 1) {
+      newestFirst =
+        new Date(transcripts[0].createdAt).getTime() >=
+        new Date(transcripts[transcripts.length - 1].createdAt).getTime();
+    }
+
+    matches.push(...transcripts.filter(isRealConversation));
+
+    if (transcripts.length < TRANSCRIPT_BATCH_SIZE) break;
+    // Already newest first and we have enough matches: no need to read further.
+    if (newestFirst && matches.length >= wanted) break;
+  }
+
+  matches.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  return matches.slice(skip, skip + take);
+}
+
+// Evaluations are queued asynchronously, so remember what was queued recently
+// to avoid re-queueing (and re-billing) the same transcripts on every page load.
+const EVALUATION_REQUEUE_WINDOW_MS = 15 * 60 * 1000;
+const recentlyQueuedEvaluations = new Map<string, number>();
 
 // --- Helper: Queue Evaluations in Background ---
 function queueEvaluationsForTranscripts(
-  transcripts: any[], 
-  apiKey: string, 
+  transcripts: any[],
+  secretKey: string,
   projectID: string
 ) {
   if (!ENABLE_EVALUATIONS) return;
@@ -98,6 +163,10 @@ function queueEvaluationsForTranscripts(
     
     // Must not have evaluations already
     if (t.evaluations && t.evaluations.length > 0) return false;
+
+    // Must not have been queued recently
+    const queuedAt = recentlyQueuedEvaluations.get(t.id);
+    if (queuedAt && Date.now() - queuedAt < EVALUATION_REQUEUE_WINDOW_MS) return false;
     
     // Must meet minimum criteria: duration > 30s
     const durationProp = t.properties?.find((p: any) => p.name === 'duration');
@@ -118,39 +187,30 @@ function queueEvaluationsForTranscripts(
 
   console.log(`Queueing evaluations for ${needsEvaluation.length} transcripts`);
 
-  // Run evaluations in background (fire and forget)
-  Promise.all(
-    needsEvaluation.map(async (transcript: any) => {
-      try {
-        // Run all configured evaluations for this transcript
-        await Promise.all(
-          Object.entries(EVALUATION_IDS).map(async ([name, evalID]) => {
-            const response = await fetch(
-              `https://analytics-api.voiceflow.com/v1/transcript-evaluation/${evalID}/transcript/${transcript.id}`,
-              {
-                method: 'POST',
-                headers: {
-                  'authorization': apiKey,
-                  'content-type': 'application/json'
-                },
-                body: JSON.stringify({ projectID })
-              }
-            );
+  // Queue runs in the background (fire and forget). Runs are asynchronous on the
+  // Platform API; results show up later in transcript.evaluations on a refresh.
+  const transcriptIDs = needsEvaluation.map((t: any) => t.id);
+  const evaluationIDs = Object.values(EVALUATION_IDS);
+  transcriptIDs.forEach((id: string) => recentlyQueuedEvaluations.set(id, Date.now()));
 
-            if (!response.ok) {
-              console.error(`Failed to run ${name} evaluation for ${transcript.id}:`, response.status);
-              return;
-            }
-
-            const result = await response.json();
-            console.log(`✓ ${name} evaluation completed for ${transcript.id}:`, result.result.value);
-          })
-        );
-      } catch (error) {
-        console.error(`Error running evaluations for transcript ${transcript.id}:`, error);
+  voiceflowPlatformFetch(
+    `/v1/stable/evaluation/queue-runs?projectID=${projectID}`,
+    secretKey,
+    { method: 'POST', body: { evaluationIDs, transcriptIDs } }
+  )
+    .then(async (response) => {
+      if (!response.ok) {
+        transcriptIDs.forEach((id: string) => recentlyQueuedEvaluations.delete(id));
+        console.error('Failed to queue evaluations:', response.status, await response.text().catch(() => ''));
+        return;
       }
+      const result = await response.json().catch(() => ({}));
+      console.log('✓ Evaluations queued:', JSON.stringify(result));
     })
-  ).catch(err => console.error('Background evaluation error:', err));
+    .catch((err) => {
+      transcriptIDs.forEach((id: string) => recentlyQueuedEvaluations.delete(id));
+      console.error('Background evaluation error:', err);
+    });
 }
 
 // --- Loader for Server-Side Data Fetching ----
@@ -163,56 +223,25 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const take = 10; 
   const skip = (page - 1) * 10;
 
-  const voiceflowApiKey = getVoiceflowApiKey();
+  const voiceflowSecretKey = getVoiceflowSecretKey();
   const voiceflowProjectId = getVoiceflowProjectId();
 
-  if (!validateVoiceflowApiKey(voiceflowApiKey) || !validateVoiceflowProjectId(voiceflowProjectId)) {
-    return { error: "Voiceflow API Key or Project ID is not configured." };
+  if (!validateVoiceflowSecretKey(voiceflowSecretKey) || !validateVoiceflowProjectId(voiceflowProjectId)) {
+    return { error: "Voiceflow secret key or Project ID is not configured." };
   }
-
-  const productionEnvId = getProductionEnvironmentId(voiceflowProjectId);
 
   try {
     // If a specific transcriptId is requested, fetch only that
     if (transcriptId) {
-      const response = await fetch(
-        `https://analytics-api.voiceflow.com/v1/transcript/${transcriptId}?filterConversation=true`, 
-        {
-          method: 'GET',
-          headers: { 'authorization': voiceflowApiKey, 'content-type': 'application/json' },
-        }
-      );
-      if (!response.ok) throw new Error(`Failed to fetch transcript ${transcriptId}`);
-      const data = await response.json();
+      const data = await fetchTranscriptDetail(voiceflowSecretKey!, voiceflowProjectId!, transcriptId);
       
       const logs = parseTranscriptLogs(data.transcript?.logs || []);
       return { selectedTranscript: { summary: data.transcript, logs } };
     }
 
-    // Fetch the list of transcripts (no filters in API call)
+    // Fetch the list of real conversations (newest first)
     console.log(`[LOADER] Fetching transcripts: take=${take}, skip=${skip}`);
-    const response = await fetch(
-      `https://analytics-api.voiceflow.com/v1/transcript/project/${voiceflowProjectId}?take=${take}&skip=${skip}&order=DESC`,
-      {
-        method: 'POST',
-        headers: { 'authorization': voiceflowApiKey, 'content-type': 'application/json' },
-        body: JSON.stringify({
-          environmentID: productionEnvId,
-          filters: [
-            { id: VOICEFLOW_CONFIG.real_convo_prop_id, op: 'eq', value: 'true' }
-          ]        
-        })
-      }
-    );
-
-    if (!response.ok) {
-      const errorBody = await response.text();
-      console.error("[LOADER ERROR] Voiceflow API Error:", errorBody);
-      throw new Error(`Failed to fetch transcript list: ${response.statusText}`);
-    }
-
-    const data = await response.json();
-    const rawTranscripts = data.transcripts || [];
+    const rawTranscripts = await fetchRealConversations(voiceflowSecretKey!, voiceflowProjectId!, skip, take);
     
     // Map to summary type - no more filtering needed as API handled it
     const transcripts: TranscriptSummary[] = rawTranscripts
@@ -227,21 +256,13 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     console.log(`[LOADER] Final transcripts to display: ${transcripts.length}`);
 
     // Queue evaluations for transcripts that need them (non-blocking)
-    queueEvaluationsForTranscripts(rawTranscripts, voiceflowApiKey, voiceflowProjectId);
+    queueEvaluationsForTranscripts(rawTranscripts, voiceflowSecretKey!, voiceflowProjectId!);
 
     // If there are transcripts, fetch the first one to display initially
     if (transcripts.length > 0) {
       console.log(`[LOADER] Fetching first transcript details: ${transcripts[0].id}`);
       const firstTranscriptId = transcripts[0].id;
-      const detailResponse = await fetch(
-        `https://analytics-api.voiceflow.com/v1/transcript/${firstTranscriptId}?filterConversation=true`,
-        {
-          method: 'GET',
-          headers: { 'authorization': voiceflowApiKey, 'content-type': 'application/json' },
-        }
-      );
-      if (!detailResponse.ok) throw new Error(`Failed to fetch initial transcript ${firstTranscriptId}`);
-      const detailData = await detailResponse.json();
+      const detailData = await fetchTranscriptDetail(voiceflowSecretKey!, voiceflowProjectId!, firstTranscriptId);
       const logs = parseTranscriptLogs(detailData.transcript?.logs || []);
       console.log(`[LOADER] Successfully loaded first transcript with ${logs.length} messages`);
       return { 

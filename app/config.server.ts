@@ -24,7 +24,7 @@ export const ENABLE_EVALUATIONS = true;
  * Update these IDs to match the evaluations configured in the Voiceflow dashboard.
  */
 export const EVALUATION_IDS = {
-  sentiment: '6a1466ed30cd9ea65e6f2161', // Customer sentiment evaluation ID
+  sentiment: process.env.VOICEFLOW_SENTIMENT_EVAL_ID || '6a1466ed30cd9ea65e6f2161', // Customer sentiment evaluation ID (env override for non-production projects)
   // Add more evaluation IDs here as needed:
   // resolved: 'eval_resolved_xxx',
   // purchase_intent: 'eval_intent_xxx',
@@ -41,7 +41,7 @@ export const VOICEFLOW_CONFIG = {
    * This ID is used to filter transcripts fetched from the Voiceflow API.
    * This value is unique per Voiceflow project.
    */
-  real_convo_prop_id: '6a344e1edf2af6fe6842bb2c',
+  real_convo_prop_id: process.env.VOICEFLOW_REAL_CONVO_PROP_ID || '6a344e1edf2af6fe6842bb2c', // env override for non-production projects
   production_environment_id: '6a1466e7d6967f015e3ae7e5',
 };
 
